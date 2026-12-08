@@ -1,4 +1,4 @@
-"""/structure 真 LLM（qwen-flash，429 切换备选）增强 + 降级契约测试。
+"""/structure 真 LLM（百炼 qwen-flash / Token Plan qwen3.8-flash）增强 + 降级契约测试。
 
 覆盖：无 Key 走本地、有 Key 真 AI 整理、溯源恒本地（铁律②）、
 LLM 失败/坏 JSON 降级、JSON 围栏解析、stored_chunks 抛错 → PARSE。
@@ -6,6 +6,7 @@ LLM 失败/坏 JSON 降级、JSON 围栏解析、stored_chunks 抛错 → PARSE�
 """
 from __future__ import annotations
 
+import json as _json
 import os
 import sys
 import unittest
@@ -53,6 +54,41 @@ class TestStructureLLM(unittest.TestCase):
             self.assertIsNotNone(llm)
             self.assertEqual(llm.name, "bailian-qwen-flash")
             self.assertTrue(llm.ready)
+
+    def test_get_llm_tokenplan_key_env(self):
+        with mock.patch.dict(os.environ, {"STUDYFLOW_TOKENPLAN_KEY": "sk-sp-test"}):
+            llm = rag.get_llm()
+            self.assertIsNotNone(llm)
+            self.assertIsInstance(llm, rag.TokenPlanLLM)
+            self.assertEqual(llm.name, "tokenplan-qwen3.8-flash")
+            self.assertTrue(llm.ready)
+
+    def test_get_llm_sk_sp_in_bailian_env(self):
+        # 兼容：sk-sp- 误填进旧变量也走 Token Plan 专属端点，且不用于 embedding。
+        with mock.patch.dict(os.environ, {"STUDYFLOW_BAILIAN_KEY": "sk-sp-test"}):
+            llm = rag.get_llm()
+            self.assertIsInstance(llm, rag.TokenPlanLLM)
+            self.assertIsInstance(rag.get_embedder(), rag.HashingEmbedder)
+
+    def test_tokenplan_generate_openai_shape(self):
+        payload = {"choices": [{"message": {"content": "你好"}}]}
+        fake_url = "https://token-plan.mock/v1/chat/completions"
+        with mock.patch.object(rag, "TOKENPLAN_LLM_URL", fake_url), \
+             mock.patch.object(rag.urllib.request, "urlopen") as urlopen:
+            urlopen.return_value.__enter__.return_value.read.return_value = _json.dumps(payload).encode("utf-8")
+            llm = rag.TokenPlanLLM(api_key="sk-sp-test")
+            out = llm.generate("hi", system="sys")
+        self.assertEqual(out, "你好")
+        self.assertEqual(llm.last_model, "qwen3.8-flash")
+        req = urlopen.call_args[0][0]
+        self.assertEqual(req.full_url, fake_url)
+        self.assertEqual(req.get_header("Authorization"), "Bearer sk-sp-test")
+        body = _json.loads(req.data.decode("utf-8"))
+        self.assertEqual(body["model"], "qwen3.8-flash")
+        self.assertEqual(body["messages"], [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "hi"},
+        ])
 
     def test_no_key_local_path(self):
         with mock.patch.object(rag, "get_llm", return_value=None), \

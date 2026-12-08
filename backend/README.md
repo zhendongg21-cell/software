@@ -14,7 +14,11 @@ python backend/server.py
 # 可用环境变量覆盖：
 #   HOST=127.0.0.1  仅本机（调试）
 #   PORT=8123       改端口
+#   STUDYFLOW_TOKENPLAN_KEY=sk-sp-xxx  百炼 Token Plan 专属 Key（qwen3.8-flash）
+#   STUDYFLOW_BAILIAN_KEY=sk-xxx       百炼按量付费 Key（qwen-flash + text-embedding-v2）
 ```
+
+> **密钥只走环境变量，绝对不要写进代码或仓库文件。** Token Plan 专属 Key（`sk-sp-` 开头）必须配专属 Base URL；填进旧变量 `STUDYFLOW_BAILIAN_KEY` 也能自动识别，但embedding 不会用它（专属端点无 embedding 模型，详见下方"接入层"）。
 
 首次启动会把 `seed/` 下两份样例（CS 红黑树 / 中文文心雕龙）自动导入，并先建好对应知识点。
 
@@ -150,12 +154,20 @@ k=xx     → 200，夹到合法值 ✅
 
 **历史基线（2026-11-29，全表扫描旧路径，未达标）**：e2e 中位 2656ms = 3.79× 目标、纯打分 1501ms。本次优化降至 461ms（**5.76× 提速**），瓶颈（全表读盘 + Python 解码/打分）已消除。
 
-## 嵌入层：百炼真 embedding 主 + 哈希降级（零 pip 依赖）
+## 接入层：Token Plan 主 + 百炼按量付费备选 + 哈希降级（零 pip 依赖）
 
-本机 **pip 连不上 PyPI**，装不了本地 embedding 模型。两条腿：
-- **主**：`BailianEmbedder` 用标准库 `urllib` 调百炼 `text-embedding-v2`（1536 维、批量 25、15s 超时），读 `STUDYFLOW_BAILIAN_KEY`；任何异常降级回哈希。
+本机 **pip 连不上 PyPI**，装不了本地 embedding 模型。两条腿分别处理：
+
+**文本生成 LLM（`/structure` 用）**——三种来源按优先级自动选择：
+- **Token Plan 主**：`TokenPlanLLM` 用标准库 `urllib` 调百炼 Token Plan 专属 OpenAI 兼容端点 `https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1`，主模型 `qwen3.8-flash`，429 限流自动切 `qwen3.8-max` → `deepseek-v4-pro`，5xx/网络抖动有限退避；读 `STUDYFLOW_TOKENPLAN_KEY`（`sk-sp-` 专属 Key），误填进 `STUDYFLOW_BAILIAN_KEY` 也能识别。任何失败返回 `None` 降级本地拼装，绝不抛死、绝不伪造。
+- **按量付费备选**：`BailianLLM` 用 `sk-` Key 调 dashscope `qwen-flash`（429 切备选），读 `STUDYFLOW_BAILIAN_KEY`（非 `sk-sp-` 时）。
+- **无 Key**：本地拼装（零外部调用，测试/离线基线）。
+- `rag.get_llm()` 工厂按 Key 类型自动切换，`src` 溯源恒从本地 chunk 拼，不用模型生成（`A-W2-4` 铁律②）。
+
+**向量 embedding（检索/出题用）**：
+- **主**：`BailianEmbedder` 调按量付费 `text-embedding-v2`（1536 维、批量 25、15s 超时），读 `STUDYFLOW_BAILIAN_KEY`（仅 `sk-` 生效；`sk-sp-` Token Plan Key 专属端点无 embedding 模型，会被守卫跳过）。
 - **降级 / 零依赖基线**：`HashingEmbedder`「字符 n-gram 哈希」256 维可复现（测试保证），中文不需分词器、不依赖模型文件，术语/人名/公式召回足够验证链路。
-- `rag.get_embedder()` 工厂按 Key 有无自动切换，`store.py` / `server.py` 接口不动——这正是 `A-W1-1` 的"边界"思路。压测固定走 256 维哈希基线（清除 Key）。
+- `rag.get_embedder()` 工厂按 Key 类型自动切换，`store.py` / `server.py` 接口不动——这正是 `A-W1-1` 的"边界"思路。压测固定走 256 维哈希基线（清除 Key）。
 
 ## 合规边界（不可放宽）
 
@@ -166,7 +178,7 @@ k=xx     → 200，夹到合法值 ✅
 
 ## 还没做（后续窗口 / 队长决策）
 
-- ~~真 embedding / 真 LLM 推理~~ **已接入**：百炼 `text-embedding-v2`（`BailianEmbedder`，无 Key 降级哈希）+ `/structure` 真 qwen（`qwen-flash` 主、429 自动切备选 `qwen-plus/turbo/max`、无 Key/全限流降级本地拼装，`src` 恒本地）。
+- ~~真 embedding / 真 LLM 推理~~ **已接入**：百炼 `text-embedding-v2`（`BailianEmbedder`，无 Key 降级哈希）+ `/structure` 真 qwen（**Token Plan 专属端点 `qwen3.8-flash` 主、429 自动切 `qwen3.8-max`/`deepseek-v4-pro`**；按量付费 Key 走 `qwen-flash` 主、429 切 `qwen-plus/turbo/max`；无 Key/全限流降级本地拼装，`src` 恒本地）。
 - 鉴权、限流（凭据/账号体系由队长定，本服务不发明）。
 - 真 OCR 通道（当前只接受前端 OCR 文本 fallback）、真跨设备接力（前端 adapter 标 `NO_CROSS_DEVICE`）。
 - 检索性能：常驻索引 + `math.sumprod` 精确打分**已达标 ~700ms**（实测 461ms、recall@5=1.000）；纯标准库 LSH ANN 实测召回≈0 **已否决**；sqlite-vec / HNSW 预编译 ANN 为 W3 可选（需突破零依赖约束）。
