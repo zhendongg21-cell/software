@@ -11,7 +11,12 @@
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
+        android:usesCleartextTraffic="true"
         android:theme="@style/Theme.StudyFlow">
+        <!-- usesCleartextTraffic：局域网后端为 http://（BuildConfig.LAN_BACKEND_HOST），
+             Android 9+ 默认禁止明文流量，不开启则真机联调时所有请求被系统拦截
+             （模拟器实测已复现 "Cleartext HTTP traffic not permitted"）。
+             仅限开发/演示阶段；正式上架前应收敛为 networkSecurityConfig 白名单。 -->
 
         <activity
             android:name=".MainActivity"
