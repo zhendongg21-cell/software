@@ -250,7 +250,7 @@ private fun StudyFlowNavHost(
             }
         }
         // 每个二级 Tab 使用独立 destination，避免共用保存槽导致滚动位置互相覆盖。
-        listOf("courses", "plan", "final-review").forEach { sub ->
+        listOf("courses", "plan", "final-review", "assignment").forEach { sub ->
             composable("learning/$sub") {
                 LocalSceneContent(scene, onOpenMaterials = { navController.navigateSmart("library/materials") }) {
                     LearningScreen(
