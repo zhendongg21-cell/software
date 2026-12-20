@@ -6,6 +6,8 @@ A 的后端交付：**后端骨架 + 最小 RAG 知识库 + S4–S5 新增接口
 
 导入资料 → 切块 → 算向量 → 存 sqlite → 按语义检索；新增结构化笔记、OCR 兜底、拍照联想、静态学习计划、三核心对象 CRUD 与错题可解释可撤销可修正。**鉴权/凭据由队长决策，本服务不内置任何账号密码。**
 
+> **部署（含 Docker / systemd / 冒烟测试）见 `deploy/README.md`。**
+
 ## 怎么跑
 
 ```bash
@@ -39,13 +41,13 @@ python backend/server.py
 
 ```bash
 python -m unittest discover -s backend/tests
-# 65 个用例（33 原有契约 + 13 S4–S5 回归/HTTP + 10 真 LLM 结构 + 9 向量索引），覆盖：
+# 用严格脚手架跑全量（推荐）：python backend/tests/run_all_tests.py
 #   契约形状 / corpus 容错 / 空查询 / 检索质量 / 溯源 / 幂等 / 数据对象 / 分块 / embedder / 阈值
 #   B02 UPSERT 不丢 chunk.kp_id / B03 min_score 非法→0.15 / B04 FK 迁移与 ON DELETE SET NULL
 #   B07 confidence 返回 / P02 二进制向量兼容读 / E01–E05 HTTP 层契约（临时端口）
 ```
 
-当前状态：**65 passed**（2026-12-03 复核）。测试库写在 `backend/data/test-*.sqlite3` / `s4s5-*.sqlite3`，跑完自动删除。
+当前状态：**407 passed**（2026-12-18 复核，含多模态/文档/调度/评分/审核回归等）。测试库写在 `backend/data/test-*.sqlite3` / `s4s5-*.sqlite3`，跑完自动删除。
 
 ## 接口清单
 
@@ -55,9 +57,17 @@ python -m unittest discover -s backend/tests
 | GET | `/stats` | 各类计数 |
 | GET | `/search?q=虚静&k=3&corpus=…&min_score=0.15` | **检索**（min_score 非法→0.15，夹 [0,1]） |
 | POST | `/search` | body: `{"query","corpus","k","min_score"}` |
-| POST | `/ingest` | body: `{"doc_id","text","course","chapter","kp_name","kp_id","difficulty","source","version"}`；meta 白名单只收这些键 |
+| POST | `/ingest` | body: `{"doc_id","text","course","chapter","kp_name","kp_id","difficulty","source","version"}`；可选源文件元数据 `filename` / `path` / `mime` / `kind`（R6 起）会写进 `document` 表；元数据白名单以 `server.py` 当前 meta 白名单为准 |
 | GET / POST | `/structure` | MockLLM.structure 对端；body `{segments, note}` 或 `{segments, noteTemplate}`；src 由后端从本地块拼；失败 `degraded:true, reason:"PARSE"` |
-| POST | `/ocr` | 云端 OCR 兜底 stub：有 `text`/`fallback_text` 原样返回并标置信度；无则空文本 + `degraded:true, reason:"NO_OCR_BACKEND"`。**不联网、不伪造识别、无 ASR** |
+| POST | `/ocr` | **真识别**（`qwen3.8-flash`）：传 `image`（base64 或 data:URL）→ `{text, confidence, source, engine, latencyMs}`；`mode=local` 走端侧（Windows.Media.Ocr，稳态约 0.12 s；端侧失败/不可用返回 `degraded:true` + `LOCAL_OCR_FAILED` / `LOCAL_UNAVAILABLE`，**不静默上云**；要回落须显式 `allow_cloud_fallback:true`）；**没有图**时：有 `text`/`fallback_text` 就原样返回且 `degraded:false`，两者都没有才 `degraded:true` + `NO_OCR_BACKEND`（**不伪造识别**）。也接受 `image_ref`/`fallback_conf` 等 snake_case（Android 形态） |
+| POST | `/asr` | **语音 → 文字**（非流式 `qwen3.8-omni-flash`；模型实测 **90.7%**，`/asr` 端到端 88.8%）：传 `audio`（base64/data:URL）→ `{text, confidence, engine}`；不传音频 → `engine=asr-postponed, degraded:true`（与前端的「语音后置」语义一致） |
+| POST | `/formula` | **公式 → LaTeX**（专用 prompt + `qwen3-vl-plus`，条目级 ≈93%）：传 `image` → `{latex, items[], count, engine}`；**慢（约 23 s）只能异步**；无图 → `formula-no-image` |
+| POST | `/socratic/start` | 苏格拉底四步：`{course, chapter, kp_id, kp_name, n?}` → `{sid, step:"diagnose", questions[3–5], maxProbes:2}` |
+| POST | `/socratic/answer` | `{sid, action:"answer"\|"skip"\|"hint", correct?, explain?, variation?, pitfall?}` → 按步推进（diagnose → probe ≤2 次 → threshold 三条 → card） |
+| GET | `/socratic/session?id=` | 会话当前状态（含 payload） |
+| GET | `/hole_cards?course=&status=` | 知识漏洞卡列表（`socratic` 走完自动生成） |
+| POST | `/assignment/start` | 四级作业模式：`{question, attempts?, self_rating?, diagnosis_triggered?, mode?}` → `{aid, mode, allowedModes, dUnlock, guidance}`；D 未解锁时退回 A |
+| POST | `/assignment/review` | 强制复盘闭环：`{aid, why_wrong, key_point, similar, kp_id?, qid?, wrong_answer?}`；缺项不写库，填完写 `mastery_record`（同一 aid 幂等） |
 | POST | `/photo_associate` | body `{"text"}` → `{candidates, needs_confirm:true, source, degraded}`；仅本地知识点字符串匹配，**零网络、零外部数据** |
 | GET | `/plan_template` | 确定性静态计划 `{goal, weeks[].days[], source:"local-static-template"}`；纯本地、无 AI/网络 |
 | GET / POST | `/knowledge_points` | 知识点列表 / 新建（POST 即 B02 UPSERT，重复写不清空已有 `chunk.kp_id`） |
@@ -67,6 +77,18 @@ python -m unittest discover -s backend/tests
 | GET / POST | `/mastery_records` | 错题/掌握度列表（默认隐藏 `revoked=1`）/ 新建 |
 | PUT / PATCH / DELETE | `/mastery_records/<id>` | 更新（PATCH `{"revoked":true}` 即撤销）/ 删除 |
 | POST | `/mastery_records/auto_capture` | body 必须含 `kp_id` + `reason` → `{id, reason, revoked:false, ...}`；**可解释、可撤销、可修正** |
+
+### 其它已实现路由（S4–S7 队友交付｜路径索引）
+
+> 2026-12-18 复核发现接口表缺这批（代码有、README 无）。这里只做**路径索引**，不重复字段说明。
+
+| 组 | 路径 |
+|---|---|
+| 知识图谱 | `/knowledge_graph`、`/knowledge_graph/export`、`/knowledge_point_relations` |
+| 出题与复习 | `/review/ranking`、`/review/logs`、`/review/intents`、`/review/intents/revoke`、`/review/quiz`、`/review/card`、`/review/register`、`/review/rate`、`/review/due`、`/review/history`、`/review/shadow`、`/review/config`、`/review/config/history`、`/review/mode` |
+| FSRS 调度 | `/scheduler/status`、`/scheduler/register`、`/scheduler/card`、`/scheduler/review`、`/scheduler/due`、`/scheduler/shadow`、`/scheduler/history`、`/scheduler/engine`、`/scheduler/preview`、`/scheduler/config_history` |
+
+（字段/请求示例见 `docs/A-W2-4_*`、`docs/S6开工包_*` 与对应模块；本表只保证「路由能被找到」。）
 
 错误响应统一 `{error, message, degraded:true, reason}`，不把栈丢给前端。`204/304` 响应不带 body（Content-Length: 0）。
 
@@ -103,9 +125,16 @@ python -m unittest discover -s backend/tests
 | `schema.sql` | 三核心对象 + 六标签 + 块与向量；`question.kp_id` / `mastery_record.kp_id,qid` 均 `ON DELETE SET NULL`；`chunk.confidence` |
 | `tests/test_contract.py` | 33 个原有契约与检索用例 |
 | `tests/test_s4s5_regression.py` | 13 个 S4–S5 回归 + HTTP 契约用例 |
-| `tests/test_structure_llm.py` | 10 个 `/structure` 真 LLM 用例（全 mock，无网络/DB；src 本地铁律、降级、JSON 围栏） |
 | `tests/test_vec_index.py` | 9 个向量索引用例（sumprod 精度、与暴力参考 100% 一致、缓存失效、corpus/阈值/混合维度/浏览） |
 | `tests/bench_50k.py` | 50k 块压测：写入 / 纯打分 / 冷启动首查 / 端到端 warm / recall@5，务实目标 ~700ms（实测 461ms 达成） |
+| `media_api.py` | `/ocr` `/asr` `/formula` 的处理器（安全包装：依赖异常不 500；媒体大小守卫覆盖所有字段；`mode=local` 隐私模式不静默上云） |
+| `study_api.py` | 苏格拉底四步 + 四级作业模式 A–D 的 HTTP 层（`_SOCRATIC_LOCK` 串行化读-改-写；review 强制 aid/qid 校验） |
+| `socratic.py` / `assignment.py` / `text_guard.py` | 规则引擎（诊断/追问/阈值/漏洞卡；A–D 模式与 D 触发；`as_bool` 严格布尔；答案泄露检测共用实现） |
+| `llm.py` | 多模态客户端（两套 Key 按能力选择；429/5xx 重试；公式围栏清洗） |
+| `ocr_local.py` | 端侧 OCR（Windows.Media.Ocr 常驻 worker，稳态 121 ms） |
+| `document` 表 / `chunk.start_ms,end_ms` | 源文件登记（`/ingest` 自动写 filename/path/mime/kind/bytes+sha256）+ 音视频可溯源（`chunk.start_ms/end_ms` 目前仅 schema 预留） |
+| `tests/test_media_api.py` / `test_study_api.py` / `test_audit_fixes.py` | 26 / 47 / 75 个多模态、状态机与 2026-12-18 审核/复核回归用例 |
+| `tests/test_structure_llm.py` | **13** 个 `/structure` 真 LLM 用例（全 mock，无网络/DB；src 本地铁律、降级、JSON 围栏） |
 | `seed/` | 两份样例资料（理工 + 人文，跨专业场景） |
 
 ## 数据模型要点
@@ -172,7 +201,7 @@ k=xx     → 200，夹到合法值 ✅
 ## 合规边界（不可放宽）
 
 - 出题权重原式 `错题权重×0.4 + 章节重要度×0.2 + 群体匿名难点热度×0.2 + 遗忘曲线×0.15 + 学生自评薄弱×0.05` = **待商量草案·数值勿改**，本后端**不实现**该引擎。
-- 语音 ASR / 视频 / 关联课程后置；`/ocr` 仅云端兜底 stub，无真实 ASR。
+- 视频 / 关联课程后置；`/ocr` `/asr` `/formula` 已接真（见上表），无 Key 时降级。
 - 课程模块分两步；知识结构用**知识点关联**非文件夹；内核落移动端壳，不退化成 PC 网页 LMS。
 - 外部资料标「外部公开资料·待核实」；不编造实测结果。
 

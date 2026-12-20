@@ -12,12 +12,15 @@
 
 from __future__ import annotations
 
+import functools
+import hashlib
 import heapq
 import json
 import os
 import sqlite3
 import struct
 import sys
+import time
 import threading
 import uuid
 from array import array
@@ -30,6 +33,14 @@ SCHEMA_PATH = os.path.join(HERE, "schema.sql")
 # T02：所有写操作共用的最小并发锁（线程安全；不跨进程，不引入鉴权）。
 WRITE_LOCK = threading.RLock()
 
+# 第 22 轮（资源/异常安全）：很多读写函数是 `conn = _connect() … conn.close()`，
+# 没有 try/finally —— 中间抛异常（典型是外键 IntegrityError）时，异常 traceback 会让
+# 栈帧保持存活，连接与未回滚的事务一直占着 sqlite 写锁，后续写请求 `database is locked`
+# （一次非法 /mastery_records 就能让后面所有写请求 500）。
+# 修法：_connect() 把连接记进线程局部栈，文件末尾用 _autoclose_conn 包装层在
+# 「本次调用结束（含异常）」统一 close；函数体不动（减少与队友的冲突）。
+_CONN_STACK = threading.local()
+
 # 当前 schema 里「后加的列」清单：旧库缺哪个就 ALTER 补哪个。
 # CREATE TABLE IF NOT EXISTS 不会给已存在的表加列，所以必须显式补齐。
 _ADDED_COLUMNS = {
@@ -39,11 +50,16 @@ _ADDED_COLUMNS = {
         "source": "TEXT DEFAULT ''", "version": "TEXT DEFAULT 'v1'",
         "page": "INTEGER DEFAULT 0", "ord": "INTEGER DEFAULT 0",
         "confidence": "REAL DEFAULT 1.0",
+        "start_ms": "INTEGER DEFAULT 0", "end_ms": "INTEGER DEFAULT 0",
     },
     "knowledge_point": {
         "prereq": "TEXT DEFAULT ''", "related_courses": "TEXT DEFAULT ''",
         "difficulty": "TEXT DEFAULT ''", "importance": "REAL DEFAULT 0.5",
         "source": "TEXT DEFAULT ''", "version": "TEXT DEFAULT 'v1'",
+    },
+    "assignment_session": {
+        "reviewed": "INTEGER DEFAULT 0",
+        "mastery_id": "TEXT DEFAULT ''",
     },
     "question": {
         "kp_id": "TEXT", "qtype": "TEXT DEFAULT ''", "difficulty": "TEXT DEFAULT ''",
@@ -54,11 +70,19 @@ _ADDED_COLUMNS = {
         "qid": "TEXT",
         "wrong_answer": "TEXT DEFAULT ''",
         "error_type": "TEXT DEFAULT ''",
+        # 第 29 轮：旧库（B04 之前的 mastery_record）缺下面这几列，迁移后
+        # list_mastery_records / add_mastery / mastery_stats 都会报 no such column。
+        "difficulty": "TEXT DEFAULT ''",
+        "correct": "INTEGER DEFAULT 0",
+        "score": "REAL DEFAULT 0",
+        "stuck_sec": "INTEGER DEFAULT 0",
+        "note": "TEXT DEFAULT ''",
         "first_cause": "TEXT DEFAULT ''",
         "review_count": "INTEGER DEFAULT 0",
         "mastery_status": "TEXT DEFAULT '未掌握'",
         "reason": "TEXT DEFAULT ''",
         "revoked": "INTEGER DEFAULT 0",
+        "created_at": "TEXT DEFAULT ''",   # 旧库没有；ALTER 不能用非常量默认值
     },
     "review_log": {
         "context_id": "TEXT DEFAULT ''",
@@ -83,6 +107,9 @@ def _connect() -> sqlite3.Connection:
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
+    stack = getattr(_CONN_STACK, "stack", None)
+    if stack is not None:
+        stack.append(conn)         # 由 _autoclose_conn 在调用结束时统一 close
     return conn
 
 
@@ -253,6 +280,10 @@ def ingest_document(
     version: str = "v1",
     confidence: float = 1.0,
     conn: sqlite3.Connection | None = None,
+    filename: str = "",
+    path: str = "",
+    mime: str = "",
+    kind: str = "text",
 ) -> dict:
     own = conn is None
     conn = conn or _connect()
@@ -278,6 +309,26 @@ def ingest_document(
                 (cid, len(vec), sqlite3.Binary(_pack_vec(vec))),
             )
             n += 1
+        # M7（审核）：document 表之前只有 schema/CRUD/测试，没有任何生产写入。
+        # 在同一个事务里登记源文件（bytes + sha256 指纹，可供 find_document_by_sha 查重）。
+        # R6（2026-12-18 复核）：补 filename/path/mime/kind —— /ingest 可透传。
+        try:
+            raw = text.encode("utf-8") if isinstance(text, str) else b""
+            conn.execute(
+                """INSERT INTO document
+                   (doc_id, filename, path, mime, bytes, sha256, kind, course, chapter,
+                    source, version, captured_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(doc_id) DO UPDATE SET
+                     filename=excluded.filename, path=excluded.path, mime=excluded.mime,
+                     bytes=excluded.bytes, sha256=excluded.sha256, kind=excluded.kind,
+                     course=excluded.course, chapter=excluded.chapter,
+                     source=excluded.source, version=excluded.version""",
+                (doc_id, filename or "", path or "", mime or "", len(raw),
+                 hashlib.sha256(raw).hexdigest(), kind or "text",
+                 course, chapter, source, version, time.strftime("%Y-%m-%dT%H:%M:%S")))
+        except Exception:  # noqa: BLE001
+            pass          # 登记失败不影响导入本身
         conn.commit()
     result = {"doc_id": doc_id, "chunks": n, "embedder": emb.name}
     if own:
@@ -289,6 +340,12 @@ def ingest_file(path: str, **meta) -> dict:
     with open(path, "r", encoding="utf-8") as f:
         text = f.read()
     doc_id = meta.pop("doc_id", None) or os.path.splitext(os.path.basename(path))[0]
+    # ⚠️ importance 是 knowledge_point 表的字段，ingest_document 没有这个参数。
+    # server.SEED_META 把它一起传进来（B3 提交 918e81d 加入），空库首次启动会
+    # TypeError 直接起不来（已有数据的库因为 chunks>0 跳过种子，才没暴露）。
+    meta.pop("importance", None)
+    meta.setdefault("filename", os.path.basename(path))
+    meta.setdefault("path", path)
     return ingest_document(doc_id, text, **meta)
 
 
@@ -409,6 +466,91 @@ def search(
     return out
 
 
+
+# ---- document：源文件元数据（溯源链锚点） ------------------------------------
+
+_DOC_FIELDS = (
+    "filename", "path", "mime", "bytes", "sha256", "kind",
+    "course", "chapter", "page_count", "source", "captured_at", "version",
+)
+
+
+def add_document(doc_id: str, **kw) -> str:
+    """登记一份源文件。同 doc_id 重复调用即更新（幂等）。"""
+    if not doc_id:
+        raise ValueError("doc_id is required")
+    cols = [k for k in _DOC_FIELDS if k in kw]
+    conn = _connect()
+    try:
+        with WRITE_LOCK:
+            exists = conn.execute("SELECT 1 FROM document WHERE doc_id=?", (doc_id,)).fetchone()
+            if exists:
+                if cols:
+                    sets = ", ".join(f"{k}=?" for k in cols)
+                    conn.execute(f"UPDATE document SET {sets} WHERE doc_id=?",
+                                 [kw[k] for k in cols] + [doc_id])
+            else:
+                allc = ["doc_id"] + cols
+                ph = ", ".join("?" for _ in allc)
+                conn.execute(f"INSERT INTO document ({', '.join(allc)}) VALUES ({ph})",
+                             [doc_id] + [kw[k] for k in cols])
+            conn.commit()
+        return doc_id
+    finally:
+        conn.close()
+
+
+def get_document(doc_id: str) -> dict | None:
+    conn = _connect()
+    try:
+        row = conn.execute("SELECT * FROM document WHERE doc_id=?", (doc_id,)).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def list_documents(course: str | None = None, kind: str | None = None,
+                   limit: int = 200) -> list[dict]:
+    sql = "SELECT * FROM document"
+    where, args = [], []
+    if course:
+        where.append("course=?")
+        args.append(course)
+    if kind:
+        where.append("kind=?")
+        args.append(kind)
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY doc_id LIMIT ?"
+    # ⚠️ SQLite 的 LIMIT -1 等于**不限制**（会返回全表）。
+    # 所以这里必须钳住：负数/非数字 → 走默认 200；上限 10000 防一次全量拉爆内存。
+    try:
+        lim = int(limit)
+    except (TypeError, ValueError):
+        lim = 200
+    if lim < 0:
+        lim = 200
+    lim = min(lim, 10000)
+    args.append(lim)
+    conn = _connect()
+    try:
+        return [dict(r) for r in conn.execute(sql, args).fetchall()]
+    finally:
+        conn.close()
+
+
+def find_document_by_sha(sha256: str) -> dict | None:
+    """按内容指纹查重（重复导入同一文件时用）。"""
+    if not sha256:
+        return None
+    conn = _connect()
+    try:
+        row = conn.execute("SELECT * FROM document WHERE sha256=? LIMIT 1", (sha256,)).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
 def stats(conn: sqlite3.Connection | None = None) -> dict:
     own = conn is None
     conn = conn or _connect()
@@ -419,7 +561,8 @@ def stats(conn: sqlite3.Connection | None = None) -> dict:
         "knowledge_point": q("SELECT COUNT(*) FROM knowledge_point"),
         "question": q("SELECT COUNT(*) FROM question"),
         "mastery_record": q("SELECT COUNT(*) FROM mastery_record"),
-        "db": db_path(),
+        # M11（审核）：/health 与 /stats 对外，不暴露本机绝对路径（只给文件名）
+        "db": os.path.basename(db_path()),
     }
     if own:
         conn.close()
@@ -665,8 +808,8 @@ def add_mastery(kp_id: str, correct: bool, score: float = 0.0, stuck_sec: int = 
         conn.execute(
             """INSERT INTO mastery_record
                (id,kp_id,qid,correct,score,stuck_sec,note,wrong_answer,error_type,difficulty,
-                first_cause,review_count,mastery_status,reason,revoked)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                first_cause,review_count,mastery_status,reason,revoked,created_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,datetime('now','localtime'))""",
             (rid, kp_id or None, qid or None, 1 if correct else 0, score, stuck_sec, note,
              kw.get("wrong_answer", ""), kw.get("error_type", ""), kw.get("difficulty", ""),
              kw.get("first_cause", ""), int(kw.get("review_count", 0)), kw.get("mastery_status", "未掌握"),
@@ -911,3 +1054,245 @@ def consume_task_intents(course: str, task_id: str) -> int:
         count = cur.rowcount
     conn.close()
     return count
+
+
+# ===== 苏格拉底四步 / 作业模式（产品规格 §2 §3）==============================
+
+def _jload(raw, default=None):
+    try:
+        return json.loads(raw) if raw else (default if default is not None else {})
+    except Exception:  # noqa: BLE001
+        return default if default is not None else {}
+
+
+def add_socratic(sid: str, course: str = "", chapter: str = "", kp_id: str = "",
+                 kp_name: str = "", step: str = "diagnose", probe_count: int = 0,
+                 payload=None) -> str:
+    conn = _connect()
+    try:
+        with WRITE_LOCK:
+            conn.execute(
+                "INSERT INTO socratic_session (id,course,chapter,kp_id,kp_name,step,probe_count,payload)"
+                " VALUES (?,?,?,?,?,?,?,?)",
+                (sid, course or "", chapter or "", kp_id or "", kp_name or "", step or "diagnose",
+                 int(probe_count or 0), json.dumps(payload or {}, ensure_ascii=False)))
+            conn.commit()
+        return sid
+    finally:
+        conn.close()
+
+
+def get_socratic(sid: str) -> dict | None:
+    conn = _connect()
+    try:
+        row = conn.execute("SELECT * FROM socratic_session WHERE id=?", (sid,)).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def save_socratic(sid: str, **patch) -> bool:
+    cols = {k: v for k, v in patch.items()
+            if k in ("step", "probe_count", "payload", "course", "chapter", "kp_id", "kp_name")}
+    if not cols:
+        return False
+    if "payload" in cols and not isinstance(cols["payload"], str):
+        cols["payload"] = json.dumps(cols["payload"], ensure_ascii=False)
+    conn = _connect()
+    try:
+        with WRITE_LOCK:
+            sets = ", ".join(f"{k}=?" for k in cols)
+            cur = conn.execute(f"UPDATE socratic_session SET {sets} WHERE id=?",
+                               list(cols.values()) + [sid])
+            conn.commit()
+            return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def add_hole_card(hid: str, course: str = "", chapter: str = "", kp_id: str = "",
+                  kp_name: str = "", summary: str = "", evidence=None,
+                  status: str = "open", created_at: str = "") -> str:
+    conn = _connect()
+    try:
+        with WRITE_LOCK:
+            conn.execute(
+                "INSERT INTO hole_card (id,course,chapter,kp_id,kp_name,summary,evidence,status,created_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?)",
+                (hid, course or "", chapter or "", kp_id or "", kp_name or "", summary or "",
+                 json.dumps(evidence or {}, ensure_ascii=False), status or "open", created_at or ""))
+            conn.commit()
+        return hid
+    finally:
+        conn.close()
+
+
+def list_hole_cards(course: str | None = None, status: str | None = None,
+                    limit: int = 200) -> list[dict]:
+    sql, args = "SELECT * FROM hole_card", []
+    where = []
+    if course:
+        where.append("course=?")
+        args.append(course)
+    if status:
+        where.append("status=?")
+        args.append(status)
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY created_at DESC, id DESC LIMIT ?"
+    try:
+        lim = int(limit)
+    except (TypeError, ValueError):
+        lim = 200
+    if lim < 0:
+        lim = 200
+    args.append(min(lim, 5000))
+    conn = _connect()
+    try:
+        return [dict(r) for r in conn.execute(sql, args).fetchall()]
+    finally:
+        conn.close()
+
+
+def add_assignment_session(aid: str, question: str = "", answer_key: str = "",
+                           mode: str = "A", attempts: int = 0, payload=None,
+                           created_at: str = "") -> str:
+    conn = _connect()
+    try:
+        with WRITE_LOCK:
+            conn.execute(
+                "INSERT INTO assignment_session (id,question,answer_key,mode,attempts,payload,created_at)"
+                " VALUES (?,?,?,?,?,?,?)",
+                (aid, question or "", answer_key or "", mode or "A", int(attempts or 0),
+                 json.dumps(payload or {}, ensure_ascii=False), created_at or ""))
+            conn.commit()
+        return aid
+    finally:
+        conn.close()
+
+
+def get_assignment_session(aid: str) -> dict | None:
+    conn = _connect()
+    try:
+        row = conn.execute("SELECT * FROM assignment_session WHERE id=?", (aid,)).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def save_assignment_session(aid: str, **patch) -> bool:
+    cols = {k: v for k, v in patch.items()
+            if k in ("mode", "attempts", "payload", "question", "answer_key")}
+    if not cols:
+        return False
+    if "payload" in cols and not isinstance(cols["payload"], str):
+        cols["payload"] = json.dumps(cols["payload"], ensure_ascii=False)
+    conn = _connect()
+    try:
+        with WRITE_LOCK:
+            sets = ", ".join(f"{k}=?" for k in cols)
+            cur = conn.execute(f"UPDATE assignment_session SET {sets} WHERE id=?",
+                               list(cols.values()) + [aid])
+            conn.commit()
+            return cur.rowcount > 0
+    finally:
+        conn.close()
+
+def record_assignment_review(aid: str, *, kp_id: str = "", qid: str = "", note: str = "",
+                             wrong_answer: str = "", error_type: str = "复盘未掌握",
+                             first_cause: str = "", payload=None) -> dict:
+    """原子占位 + 写错题本：同一 aid 并发/重放都只写一条。
+
+    第 16 轮实测：串行版的「查一下有没有 → 再写」在 8 个并发请求下被击穿
+    （写了 8 条错题本）。所以把「查 + 占位 + 写错题本」放进同一个 WRITE_LOCK
+    和同一个连接里，靠 `reviewed` 列做原子占位。
+
+    返回 {"duplicate": bool, "mastery_id": str}
+    """
+    rid = uuid.uuid4().hex[:12]
+    conn = _connect()
+    try:
+        with WRITE_LOCK:
+            row = None
+            if aid:
+                row = conn.execute(
+                    "SELECT reviewed, mastery_id, payload FROM assignment_session WHERE id=?",
+                    (aid,)).fetchone()
+            # 老数据兼容：列还是 0 但 payload 里已经记过 mastery_id → 视作已复盘
+            if row is not None and not int(row["reviewed"] or 0):
+                try:
+                    old = json.loads(row["payload"] or "{}")
+                except Exception:  # noqa: BLE001
+                    old = {}
+                if old.get("mastery_id"):
+                    conn.execute(
+                        "UPDATE assignment_session SET reviewed=1, mastery_id=? WHERE id=?",
+                        (old["mastery_id"], aid))
+                    conn.commit()
+                    return {"duplicate": True, "mastery_id": old["mastery_id"]}
+            if row is not None and int(row["reviewed"] or 0):
+                return {"duplicate": True, "mastery_id": row["mastery_id"] or ""}
+            conn.execute(
+                """INSERT INTO mastery_record
+                   (id,kp_id,qid,correct,score,stuck_sec,note,wrong_answer,error_type,difficulty,
+                    first_cause,review_count,mastery_status,reason,revoked,created_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,datetime('now','localtime'))""",
+                (rid, kp_id or None, qid or None, 0, 0.0, 0, note or "", wrong_answer or "",
+                 error_type or "", "", first_cause or "", 0, "未掌握",
+                 "D 模式强制复盘闭环", 0))
+            if row is not None:
+                conn.execute(
+                    "UPDATE assignment_session SET reviewed=1, mastery_id=?, payload=? WHERE id=?",
+                    (rid, json.dumps(payload or {}, ensure_ascii=False), aid))
+            conn.commit()
+            return {"duplicate": False, "mastery_id": rid}
+    finally:
+        conn.close()
+
+# --------------------------------------------------------------------------- #
+# 第 22 轮（资源/异常安全）：给「没有 try/finally close」的连接使用者统一兜底
+# --------------------------------------------------------------------------- #
+def _autoclose_conn(fn):
+    """包装层：本次调用（含异常）结束前，关掉期间打开的所有 sqlite 连接。
+
+    连接由 _connect() 记到线程局部栈；嵌套调用（外层也走包装层）时用栈恢复。
+    显式 conn.close() 仍保留（重复 close 是 no-op）。
+    """
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        outer = getattr(_CONN_STACK, "stack", None)
+        _CONN_STACK.stack = []
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            opened = _CONN_STACK.stack
+            _CONN_STACK.stack = outer
+            for c in opened:
+                try:
+                    c.close()
+                except Exception:  # noqa: BLE001
+                    pass
+    return wrapper
+
+
+# 这些函数原来在异常时会留下连接（AST 扫出 27 个）。只包这些，不动其它。
+_AUTOCLOSE_FUNCS = (
+    "init_db", "ingest_document", "search", "stats",
+    "list_knowledge_points", "get_knowledge_point", "add_knowledge_point",
+    "add_relation", "list_relations",
+    "list_questions", "get_question", "add_question",
+    "list_mastery_records", "get_mastery_record", "mastery_stats", "add_mastery",
+    "_update", "_delete",
+    "stored_chunks", "photo_candidates",
+    "add_review_log", "list_review_logs",
+    "add_intent", "get_intent", "list_intents", "revoke_intent", "consume_task_intents",
+)
+for _name in _AUTOCLOSE_FUNCS:
+    _fn = globals().get(_name)
+    if callable(_fn):
+        globals()[_name] = _autoclose_conn(_fn)
+del _name, _fn
+
+# 第 29 轮：add_mastery_record = add_mastery 是在包装循环之前定义的别名，
+# 它指向的是**未包装**的原函数（异常时连接不会被关）。包装完成后重新绑定。
+add_mastery_record = add_mastery

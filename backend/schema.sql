@@ -60,6 +60,26 @@ CREATE TABLE IF NOT EXISTS mastery_record (
 
 -- 资料块（RAG 的检索单元）：六标签挂在块上
 -- kp_id 外键（可空：未挂知识点的资料块允许存在），空则存 NULL，不能存 ''。
+-- 源文件元数据（溯源链的锚点：chunk.doc_id → document.doc_id）
+-- 没有这张表时，doc_id 只是个字符串，说不清「这个块来自哪个文件、什么时候采的」。
+CREATE TABLE IF NOT EXISTS document (
+  doc_id      TEXT PRIMARY KEY,
+  filename    TEXT DEFAULT '',
+  path        TEXT DEFAULT '',
+  mime        TEXT DEFAULT '',
+  bytes       INTEGER DEFAULT 0,
+  sha256      TEXT DEFAULT '',        -- 内容指纹，用于重复导入去重
+  kind        TEXT DEFAULT '',        -- pdf / pptx / docx / image / audio / video
+  course      TEXT DEFAULT '',
+  chapter     TEXT DEFAULT '',
+  page_count  INTEGER DEFAULT 0,      -- 页数或时长秒数
+  source      TEXT DEFAULT '',        -- 采集方式：upload / photo / audio / import
+  captured_at TEXT DEFAULT '',        -- ISO 时间；空表示未知
+  version     TEXT DEFAULT 'v1'
+);
+CREATE INDEX IF NOT EXISTS idx_document_course ON document(course, chapter);
+CREATE INDEX IF NOT EXISTS idx_document_sha ON document(sha256);
+
 CREATE TABLE IF NOT EXISTS chunk (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
   doc_id     TEXT NOT NULL,
@@ -73,6 +93,8 @@ CREATE TABLE IF NOT EXISTS chunk (
   page       INTEGER DEFAULT 0,
   ord        INTEGER DEFAULT 0,
   confidence REAL DEFAULT 1.0,        -- B07：块级置信度，<0.8 由前端标黄
+  start_ms   INTEGER DEFAULT 0,       -- 音视频块起始毫秒；0 表示非时间轴来源
+  end_ms     INTEGER DEFAULT 0,       -- 音视频块结束毫秒
   text       TEXT NOT NULL
 );
 
@@ -134,3 +156,40 @@ CREATE TABLE IF NOT EXISTS review_intent (
   UNIQUE (kp_id, kind, scope)
 );
 CREATE INDEX IF NOT EXISTS idx_review_intent_active ON review_intent(kind, scope);
+
+-- ===== 苏格拉底四步（产品规格 §2）=====
+CREATE TABLE IF NOT EXISTS socratic_session (
+  id          TEXT PRIMARY KEY,
+  course      TEXT DEFAULT '',
+  chapter     TEXT DEFAULT '',
+  kp_id       TEXT DEFAULT '',
+  kp_name     TEXT DEFAULT '',
+  step        TEXT DEFAULT 'diagnose',   -- diagnose → probe → threshold → card
+  probe_count INTEGER DEFAULT 0,
+  payload     TEXT DEFAULT '{}'          -- JSON：questions / answers / probes / history
+);
+
+CREATE TABLE IF NOT EXISTS hole_card (
+  id          TEXT PRIMARY KEY,
+  course      TEXT DEFAULT '',
+  chapter     TEXT DEFAULT '',
+  kp_id       TEXT DEFAULT '',
+  kp_name     TEXT DEFAULT '',
+  summary     TEXT DEFAULT '',
+  evidence    TEXT DEFAULT '{}',
+  status      TEXT DEFAULT 'open',       -- open / fixed
+  created_at  TEXT DEFAULT ''
+);
+
+-- ===== 四级作业模式 A–D（产品规格 §3）=====
+CREATE TABLE IF NOT EXISTS assignment_session (
+  id          TEXT PRIMARY KEY,
+  question    TEXT DEFAULT '',
+  answer_key  TEXT DEFAULT '',
+  mode        TEXT DEFAULT 'A',
+  attempts    INTEGER DEFAULT 0,
+  payload     TEXT DEFAULT '{}',
+  reviewed    INTEGER DEFAULT 0,        -- 复盘闭环是否已落库（并发幂等的关键）
+  mastery_id  TEXT DEFAULT '',          -- 对应的 mastery_record.id
+  created_at  TEXT DEFAULT ''
+);

@@ -30,6 +30,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import sys
@@ -38,10 +39,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 import graph
+import media_api
 import rag
 import scoring
 import scheduler
 import store
+import study_api
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SEED_DIR = os.path.join(HERE, "seed")
@@ -325,8 +328,148 @@ def build_plan_template() -> dict:
     }
 
 
+def _env_max_body() -> int:
+    """请求体上限：默认 64MB；STUDYFLOW_MAX_BODY 非法/非正 → 回退 64MB 并告警（R2b）。
+
+    以前是在类定义里直接 int(...)，一个手误会让服务在 **import 阶段** 就 ValueError。
+    """
+    default = 64 * 1024 * 1024
+    raw = (os.environ.get("STUDYFLOW_MAX_BODY") or "").strip()
+    if not raw:
+        return default
+    try:
+        v = int(raw)
+    except (TypeError, ValueError):
+        sys.stderr.write(f"[backend] warn: STUDYFLOW_MAX_BODY={raw!r} 非法，回退 {default}\n")
+        return default
+    if v <= 0:
+        sys.stderr.write(f"[backend] warn: STUDYFLOW_MAX_BODY={v} 必须为正，回退 {default}\n")
+        return default
+    return v
+
+
+def _ref_error(data: dict):
+    """校验请求里给出的外键是否真实存在（第 22 轮：非法外键会 IntegrityError → 500）。
+
+    只校验**非空字符串**的 kp_id / qid；返回 (field, value) 或 None。
+    """
+    if "kp_id" in data:
+        kp = data.get("kp_id")
+        if isinstance(kp, str) and kp and not store.get_knowledge_point(kp):
+            return "kp_id", kp
+    if "qid" in data:
+        q = data.get("qid")
+        if isinstance(q, str) and q and not store.get_question(q):
+            return "qid", q
+    return None
+
+
+# 第 26 轮（类型矩阵）：POST 字段类型白名单。非法类型 → 400，避免 sqlite 绑定错误 /
+# float/int 转换错误 → 500；str 字段的 null 归一为空串（knowledge_point 的
+# course/chapter/name 是 NOT NULL，传 null 会 IntegrityError）。
+_POST_FIELD_TYPES = {
+    "/knowledge_points": {
+        "id": "str", "course": "str", "chapter": "str", "name": "str",
+        "prereq": "str", "related_courses": "str", "difficulty": "str",
+        "source": "str", "version": "str",
+    },
+    "/questions": {
+        "id": "str", "kp_id": "str", "stem": "str", "qtype": "str",
+        "difficulty": "str", "source": "str", "version": "str",
+    },
+    "/mastery_records": {
+        "kp_id": "str", "qid": "str", "note": "str", "wrong_answer": "str",
+        "error_type": "str", "difficulty": "str", "first_cause": "str",
+        "mastery_status": "str", "reason": "str",
+        "correct": "bool", "score": "num", "stuck_sec": "int",
+        "review_count": "int", "revoked": "int",
+    },
+    "/mastery_records/auto_capture": {
+        "kp_id": "str", "reason": "str", "qid": "str", "wrong_answer": "str",
+        "error_type": "str", "first_cause": "str", "difficulty": "str",
+        "note": "str", "score": "num",
+    },
+    "/knowledge_point_relations": {
+        "src_kp_id": "str", "dst_kp_id": "str", "edge_type": "str",
+        "source": "str", "course_id": "str", "weight": "num",
+    },
+    "/photo_associate": {"text": "str"},
+    # 第 30 轮：due_at 传 null 原本是合法的「现在」语义（scheduler._as_utc(None)），
+    # 不能走 str 分支被归一成 ""（会变成 ValueError）；用可空串 strn。
+    "/review/register": {"card_id": "str", "due_at": "strn"},
+    "/review/mode": {"engine": "str", "reason": "str"},
+    "/scheduler/register": {"card_id": "str", "due_at": "strn"},
+    "/scheduler/engine": {"engine": "str"},
+}
+
+
+def _post_type_error(path: str, data: dict):
+    """返回类型错误描述或 None。
+
+    第 30 轮（静态审查回归）收紧：
+    · str 字段的 None 归一成 ""（knowledge_point 的 course/chapter/name NOT NULL）；
+    · strn = 可空串：None 保留（due_at:null 是合法「现在」）；
+    · bool：接受 bool 或 0/1（契约里 correct 就是 int 1/0）；
+    · num/int：拒绝 bool；int 限 SQLite 64 位范围；num 必须是有限数（防 float() 溢出/NaN → 500）
+    """
+    spec = _POST_FIELD_TYPES.get(path)
+    if not spec:
+        return None
+    for k, kind in spec.items():
+        if k not in data:
+            continue
+        v = data[k]
+        if kind == "str":
+            if v is None:
+                data[k] = ""
+            elif not isinstance(v, str):
+                return f"{k} should be a string"
+        elif kind == "strn":
+            if v is not None and not isinstance(v, str):
+                return f"{k} should be a string or null"
+        elif kind == "bool":
+            if v is not None and not (
+                    isinstance(v, bool) or (isinstance(v, int) and v in (0, 1))):
+                return f"{k} should be a boolean (or 0/1)"
+        elif kind == "num":
+            if v is not None:
+                if isinstance(v, bool) or not isinstance(v, (int, float)):
+                    return f"{k} should be a number"
+                try:
+                    fv = float(v)
+                except OverflowError:
+                    return f"{k} is too large"
+                if not math.isfinite(fv):
+                    return f"{k} must be finite"
+        elif kind == "int":
+            if v is not None:
+                if isinstance(v, bool) or not isinstance(v, int):
+                    return f"{k} should be an integer"
+                if abs(v) > 2 ** 63 - 1:
+                    return f"{k} is out of range"
+    return None
+
+
+def _query_limit(q: dict, default: int = 100, lo: int = 1, hi: int = 1000) -> int:
+    """GET ?limit= 的统一校验：非整数/越界抛 ValueError（调用方转 400）。
+
+    第 29 轮：`limit=9223372036854775808` 会让 sqlite3 绑定 OverflowError → 500；
+    另外 scheduler._limit 本来就会对越界值抛 ValueError，但调用它的几个路由没接住。
+    """
+    raw = (q.get("limit") or [str(default)])[0]
+    try:
+        v = int(raw)
+    except (TypeError, ValueError):
+        raise ValueError("limit must be an integer")
+    if not lo <= v <= hi:
+        raise ValueError(f"limit must be between {lo} and {hi}")
+    return v
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "StudyFlowBackend/0.4"
+    # H8：连接级超时（秒）—— 防止慢连接无限占住 ThreadingHTTPServer 的线程
+    timeout = 30
 
     def _send(self, code: int, payload) -> None:
         # B06：204/304 不允许 body（Content-Length:2 是踩过的坑）
@@ -334,7 +477,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(code)
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Allow-Headers", "Content-Type")
-            self.send_header("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS")
+            self.send_header("Access-Control-Allow-Methods", "GET,HEAD,POST,PUT,PATCH,DELETE,OPTIONS")
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
@@ -344,9 +487,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
-        self.send_header("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS")
+        self.send_header("Access-Control-Allow-Methods", "GET,HEAD,POST,PUT,PATCH,DELETE,OPTIONS")
         self.end_headers()
-        self.wfile.write(body)
+        # 第 29 轮：HEAD 复用 GET 路由，但不发 body（Content-Length 仍按 GET 的 body 长度）
+        if not getattr(self, "_head_only", False):
+            self.wfile.write(body)
 
     def _error(self, code: int, err: str, msg: str, reason: str = "REQUEST") -> None:
         """C05：错误响应统一带 degraded/reason。"""
@@ -365,16 +510,61 @@ class Handler(BaseHTTPRequestHandler):
     def do_OPTIONS(self) -> None:  # noqa: N802
         self._send(204, None)
 
-    def _json_body(self):
-        length = int(self.headers.get("Content-Length") or 0)
-        raw = self.rfile.read(length) if length else b"{}"
+    def do_HEAD(self) -> None:  # noqa: N802
+        """HEAD：走 GET 的路由与状态码，但**不发 body**。
+
+        第 29 轮：BaseHTTPRequestHandler 默认没有 do_HEAD，所有 GET 路由的 HEAD
+        都返回 501 + text/html（不是统一 JSON 信封）。这里复用 do_GET、
+        由 _send 的 _head_only 抑制 body。
+        """
+        self._head_only = True
         try:
-            data = json.loads(raw or b"{}")
-        except json.JSONDecodeError:
+            self.do_GET()
+        finally:
+            self._head_only = False
+
+    # H8（2026-12-18 审核）：请求体上限。默认 64MB（音频 base64 上限 48MB + JSON 包装），
+    # 可用 STUDYFLOW_MAX_BODY 覆盖（非法/非正回退默认并告警，见 _env_max_body）。
+    MAX_BODY = _env_max_body()
+
+    def _json_body(self):
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            self._error(400, "bad_content_length", "Content-Length must be an integer", "PARSE")
+            return None
+        if length < 0 or length > self.MAX_BODY:
+            self._error(400, "bad_content_length",
+                        f"Content-Length must be in [0, {self.MAX_BODY}]", "PARSE")
+            return None
+        try:
+            raw = self.rfile.read(length) if length else b"{}"
+        except Exception:  # noqa: BLE001
+            self._error(400, "bad_body", "failed to read request body", "PARSE")
+            return None
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            self._error(400, "invalid_utf8", "body is not valid UTF-8", "PARSE")
+            return None
+        try:
+            data = json.loads(text or "{}")
+        except RecursionError:
+            # R2a（2026-12-18 复核）：10 万层嵌套数组会抛 RecursionError（不是 ValueError），
+            # 不单独捕获就会落到 _safe → 500。
+            self._error(400, "invalid_json", "JSON nesting is too deep", "PARSE")
+            return None
+        except (json.JSONDecodeError, ValueError):
             self._error(400, "invalid_json", "body is not valid JSON", "PARSE")
             return None
         if not isinstance(data, dict):
             self._error(400, "body_must_be_object", "JSON body must be an object", "PARSE")
+            return None
+        # 孤立代理对（"\ud800" 这类 JSON 转义）会在后续 UTF-8 编码/落库时炸；这里提前 400
+        try:
+            json.dumps(data, ensure_ascii=False).encode("utf-8")
+        except UnicodeEncodeError:
+            self._error(400, "invalid_unicode", "body contains unpaired surrogate", "PARSE")
             return None
         return data
 
@@ -437,9 +627,10 @@ class Handler(BaseHTTPRequestHandler):
             if p == "/review/logs":
                 course = (q.get("course") or q.get("course_id") or [None])[0]
                 try:
-                    limit = int((q.get("limit") or ["50"])[0])
-                except (TypeError, ValueError):
-                    limit = 50
+                    limit = _query_limit(q, 50)
+                except ValueError as exc:
+                    self._error(400, "bad_limit", str(exc), "REQUEST")
+                    return
                 logs = store.list_review_logs(course, limit=limit)
                 self._send(200, {"logs": logs, "count": len(logs)})
                 return
@@ -493,15 +684,21 @@ class Handler(BaseHTTPRequestHandler):
             if p in ("/scheduler/shadow", "/scheduler/history", "/scheduler/config_history"):
                 card_id = (q.get("card_id") or [None])[0]
                 try:
-                    limit = int((q.get("limit") or ["100"])[0])
-                except (TypeError, ValueError):
-                    limit = 100
-                if p == "/scheduler/shadow":
-                    rows, key = scheduler.list_shadow_logs(card_id, limit=limit), "logs"
-                elif p == "/scheduler/history":
-                    rows, key = scheduler.list_review_history(card_id, limit=limit), "events"
-                else:
-                    rows, key = scheduler.list_config_history(limit=limit), "history"
+                    limit = _query_limit(q, 100)
+                except ValueError as exc:
+                    self._error(400, "bad_limit", str(exc), "REQUEST")
+                    return
+                try:
+                    if p == "/scheduler/shadow":
+                        rows, key = scheduler.list_shadow_logs(card_id, limit=limit), "logs"
+                    elif p == "/scheduler/history":
+                        rows, key = scheduler.list_review_history(card_id, limit=limit), "events"
+                    else:
+                        rows, key = scheduler.list_config_history(limit=limit), "history"
+                except ValueError as exc:
+                    # 第 30 轮：card_id 非法等 scheduler 侧 ValueError 不能报成 bad_limit
+                    self._error(400, "bad_scheduler_query", str(exc), "REQUEST")
+                    return
                 self._send(200, {key: rows, "count": len(rows), "degraded": False})
                 return
             if p in ("/knowledge_points", "/questions", "/mastery_records"):
@@ -546,10 +743,15 @@ class Handler(BaseHTTPRequestHandler):
             if p == "/review/shadow":
                 card_id = (q.get("card_id") or [None])[0]
                 try:
-                    limit = int((q.get("limit") or ["100"])[0])
-                except (TypeError, ValueError):
-                    limit = 100
-                logs = scheduler.list_shadow_logs(card_id, limit=limit)
+                    limit = _query_limit(q, 100)
+                except ValueError as exc:
+                    self._error(400, "bad_limit", str(exc), "REQUEST")
+                    return
+                try:
+                    logs = scheduler.list_shadow_logs(card_id, limit=limit)
+                except ValueError as exc:
+                    self._error(400, "bad_scheduler_query", str(exc), "REQUEST")
+                    return
                 self._send(200, {"logs": logs, "count": len(logs)})
                 return
             if p == "/review/config":
@@ -558,19 +760,28 @@ class Handler(BaseHTTPRequestHandler):
             if p == "/review/history":
                 card_id = (q.get("card_id") or [None])[0]
                 try:
-                    limit = int((q.get("limit") or ["100"])[0])
-                except (TypeError, ValueError):
-                    limit = 100
-                events = scheduler.list_review_history(card_id, limit=limit)
+                    limit = _query_limit(q, 100)
+                except ValueError as exc:
+                    self._error(400, "bad_limit", str(exc), "REQUEST")
+                    return
+                try:
+                    events = scheduler.list_review_history(card_id, limit=limit)
+                except ValueError as exc:
+                    self._error(400, "bad_scheduler_query", str(exc), "REQUEST")
+                    return
                 self._send(200, {"events": events, "count": len(events)})
                 return
             if p == "/review/config/history":
                 try:
-                    limit = int((q.get("limit") or ["100"])[0])
-                except (TypeError, ValueError):
-                    limit = 100
-                hist = scheduler.list_config_history(limit=limit)
+                    hist = scheduler.list_config_history(limit=_query_limit(q, 100))
+                except ValueError as exc:
+                    self._error(400, "bad_limit", str(exc), "REQUEST")
+                    return
                 self._send(200, {"history": hist, "count": len(hist)})
+                return
+            out = study_api.handle_get(p, q)
+            if out is not None:
+                self._send(*out)
                 return
             self._error(404, "not_found", f"no route {u.path}", "ROUTE")
 
@@ -585,6 +796,10 @@ class Handler(BaseHTTPRequestHandler):
             if data is None:
                 return
             p = u.path.rstrip("/") or "/"
+            _type_err = _post_type_error(p, data)
+            if _type_err:
+                self._error(400, "bad_field_type", _type_err, "REQUEST")
+                return
             if p == "/search":
                 self._do_search(
                     data.get("query") or data.get("q") or "",
@@ -592,9 +807,19 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 return
             if p == "/ingest":
+                # 第 25 轮（类型矩阵）：非字符串会把 sqlite 绑定 / rag.chunk_text 打崩 → 500
                 if not data.get("text"):
                     self._error(400, "missing_text", "text is required", "REQUEST")
                     return
+                if not isinstance(data["text"], str):
+                    self._error(400, "bad_field_type", "text must be a string", "REQUEST")
+                    return
+                for _k in ("doc_id", "kp_id", "course", "chapter", "kp_name", "difficulty",
+                           "source", "version", "filename", "path", "mime", "kind"):
+                    _v = data.get(_k)
+                    if _v is not None and not isinstance(_v, str):
+                        self._error(400, "bad_field_type", f"{_k} must be a string", "REQUEST")
+                        return
                 doc_id = data.get("doc_id") or "doc"
                 kp_id = data.get("kp_id", "")
                 if kp_id:
@@ -604,32 +829,32 @@ class Handler(BaseHTTPRequestHandler):
                         source=data.get("source", ""), version=data.get("version", "v1"),
                     )
                 meta = {k: data.get(k, "") for k in
-                        ("course", "chapter", "kp_name", "kp_id", "difficulty", "source", "version")}
+                        ("course", "chapter", "kp_name", "kp_id", "difficulty", "source", "version",
+                         "filename", "path", "mime", "kind")}
                 self._send(200, store.ingest_document(doc_id, data["text"], **meta))
                 return
             if p == "/structure":
                 tpl = data.get("noteTemplate") or data.get("note") or {}
                 self._send(200, build_structure(data.get("segments", []), tpl))
                 return
+            if p == "/asr":
+                self._send(*media_api.handle_asr(data))
+                return
+            if p == "/formula":
+                self._send(*media_api.handle_formula(data))
+                return
             if p == "/ocr":
-                # C02：云端 OCR 兜底 stub。不联网、不伪造识别结果：
-                # 有 fallbackText 就原样返回并标 degraded；无则空文本 + degraded。
-                text = data.get("text") or data.get("fallback_text") or ""
-                conf = data.get("confidence", data.get("fallback_confidence", 0.5))
-                try:
-                    conf = max(0.0, min(1.0, float(conf)))
-                except (TypeError, ValueError):
-                    conf = 0.5
-                self._send(200, {
-                    "text": text, "confidence": conf,
-                    "source": data.get("imageRef") or data.get("ref") or "",
-                    "engine": "cloud-ocr-stub", "latencyMs": 0,
-                    "degraded": not bool(text), "reason": "" if text else "NO_OCR_BACKEND",
-                })
+                self._send(*media_api.handle_ocr(data))
                 return
             if p == "/photo_associate":
                 text = data.get("text") or ""
-                candidates = store.photo_candidates(text, limit=int(data.get("limit", 5)))
+                # 第 30 轮（静态审查）：limit 非法/负数/超大 → 500 或 LIMIT -1（全表）
+                try:
+                    _limit = int(data.get("limit", 5) or 5)
+                except (TypeError, ValueError):
+                    _limit = 5
+                _limit = max(1, min(50, _limit))
+                candidates = store.photo_candidates(text, limit=_limit)
                 self._send(200, {
                     "candidates": candidates, "needs_confirm": True,
                     "source": "local-knowledge-points-only", "degraded": False,
@@ -792,12 +1017,24 @@ class Handler(BaseHTTPRequestHandler):
                 if not qid or not data.get("stem"):
                     self._error(400, "missing_fields", "id and stem are required", "REQUEST")
                     return
+                # 第 26 轮：重复 id 以前直接 UNIQUE → 500；改成 409
+                if store.get_question(qid):
+                    self._error(409, "already_exists", f"question {qid} already exists", "REQUEST")
+                    return
+                _ref = _ref_error({"kp_id": data.get("kp_id", "")})
+                if _ref:
+                    self._error(400, "unknown_ref", f"{_ref[0]} does not exist: {_ref[1]}", "REQUEST")
+                    return
                 store.add_question(qid, data.get("kp_id", ""), data["stem"],
                                    qtype=data.get("qtype", ""), difficulty=data.get("difficulty", ""),
                                    source=data.get("source", ""), version=data.get("version", "v1"))
                 self._send(201, {"id": qid, "ok": True, "degraded": False})
                 return
             if p == "/mastery_records":
+                _ref = _ref_error(data)
+                if _ref:
+                    self._error(400, "unknown_ref", f"{_ref[0]} does not exist: {_ref[1]}", "REQUEST")
+                    return
                 rid = store.add_mastery(
                     data.get("kp_id", ""), bool(data.get("correct", False)),
                     score=float(data.get("score", 0.0) or 0.0), stuck_sec=int(data.get("stuck_sec", 0) or 0),
@@ -813,6 +1050,10 @@ class Handler(BaseHTTPRequestHandler):
             if p == "/mastery_records/auto_capture":
                 if not data.get("reason") or not data.get("kp_id"):
                     self._error(400, "missing_fields", "reason and kp_id are required for an explainable capture", "REQUEST")
+                    return
+                _ref = _ref_error(data)
+                if _ref:
+                    self._error(400, "unknown_ref", f"{_ref[0]} does not exist: {_ref[1]}", "REQUEST")
                     return
                 rid = store.auto_capture_wrong(
                     data["kp_id"], reason=data["reason"], qid=data.get("qid", ""),
@@ -862,6 +1103,10 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 self._send(200, {**res, "degraded": False})
                 return
+            out = study_api.handle_post(p, data)
+            if out is not None:
+                self._send(*out)
+                return
             self._error(404, "not_found", f"no route {u.path}", "ROUTE")
 
         self._safe(run)
@@ -881,6 +1126,24 @@ class Handler(BaseHTTPRequestHandler):
         updates = {k: v for k, v in data.items() if k != "id"}
         if method == "PATCH" and "revoked" in updates:
             updates["revoked"] = 1 if updates["revoked"] else 0
+        if method != "DELETE":
+            # 第 30 轮（静态审查）：PATCH kp_id/qid 传 "" 或非字符串会绕过 _ref_error，
+            # 空串写入 FK 列在新库会 IntegrityError → 500。空串/NULL 归一成 None（清空外键），
+            # 非字符串 → 400。
+            for _k in ("kp_id", "qid"):
+                if _k in updates:
+                    _v = updates[_k]
+                    if _v in ("", None):
+                        updates[_k] = None
+                    elif not isinstance(_v, str):
+                        self._error(400, "unknown_ref",
+                                    f"{_k} must be a string or null", "REQUEST")
+                        return
+            # 第 22 轮：PUT/PATCH 改 kp_id/qid 时同样校验外键，避免 IntegrityError → 500
+            _ref = _ref_error(updates)
+            if _ref:
+                self._error(400, "unknown_ref", f"{_ref[0]} does not exist: {_ref[1]}", "REQUEST")
+                return
         table = {"knowledge_points": "knowledge_point", "questions": "question",
                  "mastery_records": "mastery_record"}[resource]
         if method == "DELETE":
